@@ -4,6 +4,7 @@ import AVFoundation
 import Carbon
 import Foundation
 import ServiceManagement
+import UniformTypeIdentifiers
 import os
 
 // MARK: - Dictation state machine
@@ -378,6 +379,17 @@ final class DictationController {
         endIndicatorSession(playSound: false)
         realtime.disconnect()
         supervisor.stop(reason: .applicationQuit)
+    }
+
+    /// A session is listening, flushing, or queued to start: a mic-key press
+    /// must reach this controller (to stop it) even in a pass-through app.
+    var hasSessionInFlight: Bool {
+        switch state {
+        case .listening, .flushing:
+            return true
+        default:
+            return intent.pending != nil || intent.active != nil
+        }
     }
 
     /// Toggle: start when idle/ready; commit+flush when listening.
@@ -904,6 +916,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var micKeyModeItem: NSMenuItem!
     private var holdToTalkModeItem: NSMenuItem!
     private var pressToToggleModeItem: NSMenuItem!
+    private var passThroughMenu: NSMenu!
     private var speechProviderItem: NSMenuItem!
     private var insertionMethodItem: NSMenuItem!
     private var insertionMethodItems: [InsertionMethod: NSMenuItem] = [:]
@@ -925,6 +938,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Interprets F13 press/release according to the latched mic-key mode.
     private var micKeyInterpreter = MicKeyGestureInterpreter()
+    private var micKeyRouter = MicKeyRouter()
 
     /// Dev toggle hotkey: ⌥⌘D (Option+Command+D).
     private let toggleHotKey = CarbonHotKey(
@@ -1078,6 +1092,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         micKeyModeItem = NSMenuItem(title: "Mic Key Mode", action: nil, keyEquivalent: "")
         micKeyModeItem.submenu = micKeyModeMenu
         menu.addItem(micKeyModeItem)
+
+        passThroughMenu = NSMenu()
+        let passThroughItem = NSMenuItem(
+            title: "Apps With Their Own Dictation",
+            action: nil,
+            keyEquivalent: ""
+        )
+        passThroughItem.submenu = passThroughMenu
+        menu.addItem(passThroughItem)
+        refreshPassThroughItems()
 
         launchAtLoginItem = NSMenuItem(
             title: "Launch at Login",
@@ -1285,6 +1309,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshPlaySoundsItem()
     }
 
+    @objc private func togglePassThroughApp(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        MicKeyPassThroughApps.toggle(id, in: AppIdentity.defaults)
+        refreshPassThroughItems()
+    }
+
+    @objc private func addPassThroughApp() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose an app that runs its own dictation"
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.allowedContentTypes = [.application]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK,
+              let url = panel.url,
+              let id = Bundle(url: url)?.bundleIdentifier
+        else { return }
+        var ids = MicKeyPassThroughApps.read(from: AppIdentity.defaults)
+        if !ids.contains(id) { ids.append(id) }
+        MicKeyPassThroughApps.write(ids, to: AppIdentity.defaults)
+        refreshPassThroughItems()
+    }
+
+    @objc private func resetPassThroughApps() {
+        MicKeyPassThroughApps.reset(in: AppIdentity.defaults)
+        refreshPassThroughItems()
+    }
+
+    /// One checkable row per known app (Henry, Henry Dev, and any added), then Add and Reset.
+    private func refreshPassThroughItems() {
+        guard let menu = passThroughMenu else { return }
+        menu.removeAllItems()
+        let enabled = MicKeyPassThroughApps.read(from: AppIdentity.defaults)
+        let known = MicKeyPassThroughApps.defaults + enabled.filter {
+            !MicKeyPassThroughApps.defaults.contains($0)
+        }
+        let explainer = NSMenuItem(
+            title: "When in front, the mic key toggles the app's own dictation:",
+            action: nil,
+            keyEquivalent: ""
+        )
+        explainer.isEnabled = false
+        menu.addItem(explainer)
+        for id in known {
+            let item = NSMenuItem(
+                title: passThroughTitle(for: id),
+                action: #selector(togglePassThroughApp(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = id
+            item.state = enabled.contains(id) ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let add = NSMenuItem(title: "Add App…", action: #selector(addPassThroughApp), keyEquivalent: "")
+        add.target = self
+        menu.addItem(add)
+        let reset = NSMenuItem(
+            title: "Reset to Henry and Henry Dev",
+            action: #selector(resetPassThroughApps),
+            keyEquivalent: ""
+        )
+        reset.target = self
+        menu.addItem(reset)
+    }
+
+    private func passThroughTitle(for id: String) -> String {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+            let name = FileManager.default.displayName(atPath: url.path)
+            let trimmed = name.hasSuffix(".app") ? String(name.dropLast(4)) : name
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return MicKeyPassThroughApps.displayName(for: id)
+    }
+
     @objc private func selectHoldToTalkMode() {
         MicKeyMode.write(.holdToTalk, to: AppIdentity.defaults)
         refreshMicKeyModeItems()
@@ -1489,6 +1590,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func handleMicKeyPressed() {
+        let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        switch micKeyRouter.keyDown(
+            frontmostBundleID: frontmost,
+            passThrough: MicKeyPassThroughApps.read(from: AppIdentity.defaults),
+            localSessionInFlight: controller.hasSessionInFlight
+        ) {
+        case .passThrough(let bundleID):
+            AppLog.general.info("Mic key passed through to \(bundleID, privacy: .public)")
+            MicKeyPassThroughSignal.post(to: bundleID)
+            return
+        case .none:
+            return
+        case .local:
+            break
+        }
         let mode = MicKeyMode.read(from: AppIdentity.defaults)
         switch micKeyInterpreter.keyDown(mode: mode) {
         case .beginHold:
@@ -1501,6 +1617,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func handleMicKeyReleased() {
+        if micKeyRouter.keyUp() { return }
         guard micKeyInterpreter.keyUp() == .endHold else { return }
         controller.endHoldDictation()
     }
@@ -1558,6 +1675,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshRemapItems()
         refreshPlaySoundsItem()
         refreshMicKeyModeItems()
+        refreshPassThroughItems()
         refreshSpeechProviderItems()
     }
 
@@ -1588,6 +1706,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggleHotKey.unregister()
         f13HotKey.unregister()
         micKeyInterpreter.reset()
+        micKeyRouter.reset()
         teardownOnboardingLifecycle()
         controller.shutdown()
         NSApp.terminate(nil)
@@ -1597,6 +1716,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggleHotKey.unregister()
         f13HotKey.unregister()
         micKeyInterpreter.reset()
+        micKeyRouter.reset()
         teardownOnboardingLifecycle()
         controller?.shutdown()
     }

@@ -136,6 +136,7 @@ Otherwise macOS will steal the mic key:
 
 - **Hold to Talk** (Mic Key Mode): hold **🎤** to dictate — a blue mic indicator appears at the caret; release to stop and flush trailing tokens.
 - **Press to Toggle** (default): press **🎤** to start; press again to stop and flush.
+- **Apps with their own dictation** (menu, default: Henry and Henry Dev): while one of them is frontmost, 🎤 does not start local dictation; each press is handed to that app instead (in either mode, one press = one toggle; the release is ignored). A local session already running keeps the key so you can stop it. The hand-off is a distributed notification any app can adopt without extra permissions: name `com.local-dictation.mic-key-pressed`, object = the app's own bundle id, no userInfo. Add other apps with **Add App…**.
 - **⌥⌘D** and the menu Start/Stop item always toggle, regardless of mic-key mode.
 - Press **Esc** while active to cancel immediately (already-typed text stays).
 - Menu bar: Start/Stop, Mic Key Mode, **Speech Provider** (Voxtral ↔ Parakeet, plus **Choose Parakeet Model Folder…**), **Setup Checklist…**, Remove mic-key remap, Launch at Login, permission status, Quit.
